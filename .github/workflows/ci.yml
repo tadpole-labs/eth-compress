@@ -15,50 +15,32 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      
-    strategy:
-      fail-fast: true
-    
     name: "Build & Test"
     steps:
       - name: Checkout code
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          submodules: recursive
-          fetch-depth: 0
           persist-credentials: false
 
-      # ---------- Canonical environment: Node 24 + pnpm ----------
+      # ---------- Canonical environment: Node 26 + pnpm ----------
 
       - name: Install pnpm
-        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
-        with:
-          version: 11.10.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
 
       - name: Setup Node 26
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version: "26.5.0"
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
+          node-version: "26.13.1"
           package-manager-cache: false
-          
-      - name: Enable Corepack / pin pnpm
-        run: |
-          corepack enable
-          corepack prepare pnpm@11.10.0 --activate
-          pnpm -v
 
       - name: Install deps (deterministic)
         run: pnpm install --frozen-lockfile --ignore-scripts
 
-      - name: Clean artifacts
-        run: pnpm run clean
+      - name: Typecheck
+        run: pnpm run typecheck
 
       - name: Build
         run: pnpm run build
-      
-      - name: Test (Release builds)
+
+      - name: Test
         run: pnpm run test

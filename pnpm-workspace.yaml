@@ -10,7 +10,7 @@ strictDepBuilds: true
 ignoreScripts: true
 blockExoticSubdeps: true
 resolutionMode: time-based
-dangerouslyAllowAllBuilds: false 
+dangerouslyAllowAllBuilds: false
 savePrefix: ''
 
 trustPolicy: no-downgrade
@@ -20,12 +20,4 @@ ignoredOptionalDependencies:
 - "@esbuild/*"
 - "@biomejs/*"
 
-packages:
-  - src
-  - '!**/test/**'
-
 dedupeInjectedDeps: false
-
-peerDependencyRules:
-  ignoreMissing:
-  - "@types/react"

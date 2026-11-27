@@ -1,7 +1,6 @@
 {
   "name": "eth-compress",
   "version": "0.5.0",
-  "private": false,
   "type": "module",
   "description": "Client-to-server compression (viem-compatible) module for compressed, gas-efficient, low-latency eth_call requests.",
   "keywords": [
@@ -21,7 +20,6 @@
   "license": "Apache-2.0 OR MIT",
   "main": "./_esm/index.js",
   "types": "./_types/index.d.ts",
-  "typings": "./_types/index.d.ts",
   "exports": {
     ".": {
       "types": "./_types/index.d.ts",
@@ -35,10 +33,6 @@
       "require": "./_cjs/jit-compressor.cjs",
       "default": "./_esm/jit-compressor.js"
     },
-    "./types": {
-      "types": "./_types/index.d.ts",
-      "default": "./_types/index.d.ts"
-    },
     "./package.json": "./package.json"
   },
   "typesVersions": {
@@ -48,9 +42,6 @@
       ],
       "compressor": [
         "./_types/jit-compressor.d.ts"
-      ],
-      "types": [
-        "./_types/index.d.ts"
       ]
     }
   },
@@ -68,47 +59,30 @@
     "test:integration": "node --test test/integration.test.ts",
     "test": "pnpm run test:unit && pnpm run test:integration",
     "bench": "node test/bench.ts",
-    "lint": "biome lint .",
-    "lint:fix": "biome lint --write .",
-    "format": "biome format --write .",
-    "format:check": "biome format .",
+    "typecheck": "tsc",
     "check": "biome check .",
-    "check:fix": "biome check --write .",
-    "ci:install": "pnpm install --frozen-lockfile --ignore-scripts"
+    "check:fix": "biome check --write ."
   },
   "engines": {
     "node": ">=22.18",
     "pnpm": ">=11"
   },
-  "packageManager": "pnpm@11.10.0",
+  "packageManager": "pnpm@11.29.0",
   "devDependencies": {
-    "@biomejs/biome": "2.5.3",
-    "@biomejs/cli-darwin-arm64": "2.5.3",
-    "@biomejs/cli-linux-arm64": "2.5.3",
-    "@biomejs/cli-linux-x64": "2.5.3",
-    "@esbuild/linux-x64": "0.28.1",
-    "@esbuild/linux-arm64": "0.28.1",
-    "@esbuild/darwin-arm64": "0.28.1",
-    "@typescript/typescript-linux-x64": "7.0.2",
-    "@typescript/typescript-linux-arm64": "7.0.2",
+    "@biomejs/biome": "2.6.9",
+    "@biomejs/cli-darwin-arm64": "2.6.9",
+    "@biomejs/cli-linux-arm64": "2.6.9",
+    "@biomejs/cli-linux-x64": "2.6.9",
+    "@esbuild/darwin-arm64": "0.28.2",
+    "@esbuild/linux-arm64": "0.28.2",
+    "@esbuild/linux-x64": "0.28.2",
+    "@types/node": "26.6.11",
     "@typescript/typescript-darwin-arm64": "7.0.2",
-    "@types/node": "26.1.1",
-    "esbuild": "0.28.1",
+    "@typescript/typescript-linux-arm64": "7.0.2",
+    "@typescript/typescript-linux-x64": "7.0.2",
+    "esbuild": "0.28.2",
     "typescript": "7.0.2",
-    "viem": "2.55.0"
+    "viem": "2.58.7"
   },
-  "browserslist": [
-    ">0.3%",
-    "chrome >= 80",
-    "edge >= 80",
-    "firefox >= 113",
-    "safari >= 16.4",
-    "ios_saf >= 16.4",
-    "not dead"
-  ],
-  "sideEffects": false,
-  "workspaces": [
-    "src",
-    "!**/test/**"
-  ]
+  "sideEffects": false
 }
