@@ -1,13 +1,10 @@
-import { readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-export { join, writeFileSync };
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 export const BASE_RPC_URL = 'https://mainnet.base.org';
 export const PROXY_PORT = 42069;
 export const PROXY_URL = `http://localhost:${PROXY_PORT}`;
-export const fixtureDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixture');
+export const fixtureDir = join(import.meta.dirname, '..', 'fixture');
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -20,11 +17,7 @@ export async function retry2<T>(fn: () => Promise<T>, delayMs = 250): Promise<T>
   }
 }
 
-export const RPC_ENDPOINTS = [
-  'https://developer-access-mainnet.base.org',
-  'https://base.drpc.org',
-  'https://mainnet-preconf.base.org',
-];
+export const RPC_ENDPOINTS = ['https://base.drpc.org', 'https://mainnet-preconf.base.org'];
 
 export const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',

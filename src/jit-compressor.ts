@@ -32,95 +32,55 @@ export const compress_call = function (
   const blockParam = params?.[1];
   const overrides = params?.[2];
 
-  // Validation
-  if (
-    !txObj?.to ||
-    !txObj?.data ||
-    (() => {
-      if (overrides) for (const _ in overrides) return true;
-      for (const k in txObj) if (k !== 'to' && k !== 'data' && k !== 'from') return true;
-      return false;
-    })()
-  ) {
-    return payload;
-  }
+  // Only plain { to, data, from? } calls without state overrides are eligible.
+  if (!txObj?.to || !txObj?.data) return payload;
+  if (overrides) for (const _ in overrides) return payload;
+  for (const k in txObj) if (k !== 'to' && k !== 'data' && k !== 'from') return payload;
 
-  const originalSize = txObj.data.length;
+  const { to, from, data: inputData } = txObj;
+  const originalSize = inputData.length;
   if (originalSize < MIN_BODY_SIZE) return payload;
 
-  const inputData = txObj.data;
-  const to = txObj.to;
-  const from = txObj.from;
-  const noForward = forward === 'none';
-
-  let bytecode: string;
-  let calldata: string;
-  let decompressorAddress: string;
-  let fromAddr: string | undefined;
-  let balanceHex: string;
+  type Candidate = ReturnType<typeof _jitDecompressor>;
+  let best: Candidate;
 
   // Auto (no alg) compares JIT/FLZ/CD and keeps the smallest for every size; only an
   // explicit alg or forward:'none' (return mode, JIT-only) skips the comparison.
-  if (noForward || alg === 'jit') {
-    const result = _jitDecompressor(inputData, to, from, forward, revert, clean_env);
-    bytecode = result.bytecode;
-    calldata = result.calldata;
-    decompressorAddress = result.to;
-    fromAddr = result.from;
-    balanceHex = result.balance;
+  if (forward === 'none' || alg === 'jit') {
+    best = _jitDecompressor(inputData, to, from, forward, revert, clean_env);
   } else {
-    const fwdFrom = from ? _normHex(from).padStart(16, '0') : undefined;
-    const candidates: ReturnType<typeof _jitDecompressor>[] = [];
-
-    if (alg === 'flz' || !alg) {
-      candidates.push({
-        bytecode: flzFwdBytecode(to, forward, revert),
-        calldata: flzCompress(inputData),
-        to: DEC_ADDR,
-        from: fwdFrom,
-        balance: '0',
-      });
-    }
-    if (alg === 'cd' || !alg) {
-      // cdCompress (Solady port) negates the first 4 bytes (selector-dispatch guard); XOR them back.
-      const h = cdCompress(inputData).replace(/^0x/, '');
-      let sel = '';
-      for (let i = 0; i < 8; i += 2)
-        sel += (Number.parseInt(h.substring(i, i + 2), 16) ^ 0xff).toString(16).padStart(2, '0');
-      candidates.push({
-        bytecode: rleFwdBytecode(to, forward, revert),
-        calldata: '0x' + sel + h.substring(8),
-        to: DEC_ADDR,
-        from: fwdFrom,
-        balance: '0',
-      });
-    }
+    const fwdFrom = from ? _normHex(from) : undefined;
+    const fwd = (bytecode: string, calldata: string): Candidate => ({
+      bytecode,
+      calldata,
+      to: DEC_ADDR,
+      from: fwdFrom,
+      balance: '0',
+    });
+    const candidates: Candidate[] = [];
+    if (alg === 'flz' || !alg)
+      candidates.push(fwd(flzFwdBytecode(to, forward, revert), flzCompress(inputData)));
+    if (alg === 'cd' || !alg)
+      candidates.push(fwd(rleFwdBytecode(to, forward, revert), cdCompress(inputData)));
     if (!alg) candidates.push(_jitDecompressor(inputData, to, from, forward, revert, clean_env));
 
-    const best = candidates.reduce((a, b) =>
+    best = candidates.reduce((a, b) =>
       b.bytecode.length + b.calldata.length < a.bytecode.length + a.calldata.length ? b : a,
     );
-    bytecode = best.bytecode;
-    calldata = best.calldata;
-    decompressorAddress = best.to;
-    fromAddr = best.from;
-    balanceHex = best.balance;
   }
 
   // Skip if not beneficial
-  if (bytecode.length + calldata.length >= originalSize) return payload;
+  if (best.bytecode.length + best.calldata.length >= originalSize) return payload;
 
-  const stateOverride: any = {
-    code: bytecode,
-    balance: '0x' + balanceHex,
-  };
-
-  const compressedTxObj: any = { to: decompressorAddress, data: calldata };
-
-  if (fromAddr) compressedTxObj.from = '0x' + fromAddr;
+  const compressedTxObj: any = { to: best.to, data: best.calldata };
+  if (best.from) compressedTxObj.from = '0x' + best.from;
 
   return {
     ...payload,
-    params: [compressedTxObj, blockParam, { ...overrides, [decompressorAddress]: stateOverride }],
+    params: [
+      compressedTxObj,
+      blockParam,
+      { ...overrides, [best.to]: { code: best.bytecode, balance: '0x' + best.balance } },
+    ],
   };
 };

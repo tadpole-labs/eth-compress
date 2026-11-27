@@ -22,96 +22,50 @@ export const _hexToUint8Array = (hex: string): Uint8Array => {
   return bytes;
 };
 
-export const _uint8ArrayToHex = (bytes: Uint8Array): string => {
+export const _uint8ArrayToHex = (bytes: ArrayLike<number>): string => {
   let hex = '';
   for (let i = 0; i < bytes.length; i++) hex += _hexes[bytes[i]]!;
   return hex;
 };
 
 export type MemorySegment = number; // (s << 8) | e, both in [0..31]
-const _zeroWord = new Uint8Array(32);
-const _emptySegments: MemorySegment[] = [];
 
-export type WordStats = [
-  freq: number,
-  normFreq: number,
-  firstWordIndex: number,
-  lastWordIndex: number,
-  firstOffset: number,
-  lastOffset: number,
-  reuseCost: number,
-];
+export type WordStats = [freq: number, firstWordIndex: number, lastWordIndex: number];
 
 export interface MemoryView {
-  /** Normalized hex string (without 0x) of the original payload. */
-  readonly hex: string;
-  /** Backing buffer containing `padding` zero bytes followed by the payload. */
-  readonly buffer: Uint8Array;
-  /** Total length of the backing buffer (padding + payload length), rounded up to full words. */
-  readonly roundedLength: number;
-  /** Number of zero bytes prefixed before the payload. */
-  readonly padding: number;
   /** Length of the original (unpadded) payload in bytes. */
   readonly dataLength: number;
-  /** Number of 32-byte words in this view. */
+  /** Number of 32-byte words in the padded payload. */
   readonly wordCount: number;
-  /** Hex string (without 0x) for each 32-byte word in the view. */
+  /** Hex string (without 0x) for each 32-byte word. */
   readonly wordHexes: readonly string[];
   readonly wordStats: ReadonlyMap<string, WordStats>;
+  /** Non-zero byte runs (packed as (s<<8)|e) of each 32-byte word. */
+  readonly segments: readonly MemorySegment[][];
   /** Return the nth 32-byte word (zero-padded on the right if incomplete). */
   getWord(wordIndex: number): Uint8Array;
-  /** Return all non-zero byte segments (packed as (s<<8)|e) within the nth 32-byte word. */
-  getSegments(wordIndex: number): MemorySegment[];
-  mload(offset: number): Uint8Array;
-  /**
-   * Read an arbitrary slice starting at `offset` for `size` bytes,
-   * padding with zeros when reading past `length`.
-   */
-  slice(offset: number, size: number): Uint8Array;
 }
 
 export const initMemoryView = (calldata: string, padding: number): MemoryView => {
-  const hex = _normHex(calldata);
-  const originalBuf = _hexToUint8Array(hex);
-  let buffer = new Uint8Array(padding + originalBuf.length);
+  const originalBuf = _hexToUint8Array(calldata);
+  const wordCount = Math.ceil((padding + originalBuf.length) / 32);
+  const buffer = new Uint8Array(wordCount * 32);
   buffer.set(originalBuf, padding);
-  const rawLength = buffer.length;
-  const wordCount = Math.ceil(rawLength / 32);
-  const roundedLength = wordCount * 32;
-  if (rawLength !== roundedLength) {
-    const rounded = new Uint8Array(roundedLength);
-    rounded.set(buffer, 0);
-    buffer = rounded;
-  }
 
   const segments: MemorySegment[][] = new Array(wordCount);
   const wordHexes: string[] = new Array(wordCount);
   const wordStats = new Map<string, WordStats>();
 
-  let prevWordHex: string | null = null;
-  const wordAt = (wordIndex: number) => {
-    const base = wordIndex << 5;
-    return buffer.subarray(base, base + 32);
-  };
+  const getWord = (wordIndex: number) => buffer.subarray(wordIndex << 5, (wordIndex + 1) << 5);
 
   for (let wordIndex = 0; wordIndex < wordCount; wordIndex++) {
-    const base = wordIndex << 5;
-    const word = wordAt(wordIndex);
+    const word = getWord(wordIndex);
 
     const wordHex = _uint8ArrayToHex(word);
     wordHexes[wordIndex] = wordHex;
     const existing = wordStats.get(wordHex);
-    const isRunContinuation = prevWordHex === wordHex;
-    if (!existing) {
-      const stats: WordStats = [1, 1, wordIndex, wordIndex, base, base, -1];
-      wordStats.set(wordHex, stats);
-    } else {
-      existing[0] += 1;
-      if (!isRunContinuation) existing[1] += 1;
-      existing[3] = wordIndex;
-      existing[5] = base;
-    }
-    prevWordHex = wordHex;
+    if (!existing) wordStats.set(wordHex, [1, wordIndex, wordIndex]);
+    else existing[0]++, (existing[2] = wordIndex);
 
     const seg: MemorySegment[] = [];
     for (let i = 0; i < 32; ) {
@@ -124,43 +78,5 @@ export const initMemoryView = (calldata: string, padding: number): MemoryView =>
     segments[wordIndex] = seg;
   }
 
-  for (const stats of wordStats.values()) {
-    const baseBytes = stats[4] === 0 ? 0 : (32 - Math.clz32(stats[4]) + 7) >> 3;
-    const reuseCost = baseBytes + 3;
-    stats[6] = 32 > reuseCost ? reuseCost : -1;
-  }
-
-  const getWord = (wordIndex: number): Uint8Array => {
-    return wordIndex < 0 || wordIndex >= wordCount ? _zeroWord : wordAt(wordIndex);
-  };
-
-  const getSegments = (wordIndex: number): MemorySegment[] => {
-    return wordIndex < 0 || wordIndex >= wordCount ? _emptySegments : segments[wordIndex];
-  };
-
-  const slice = (offset: number, size: number): Uint8Array => {
-    if (size <= 0) return new Uint8Array(0);
-    const out = new Uint8Array(size);
-    if (offset < 0 || offset >= rawLength) return out;
-    const end = Math.min(offset + size, rawLength);
-    out.set(buffer.subarray(offset, end), 0);
-    return out;
-  };
-
-  const mload = (offset: number): Uint8Array => slice(offset, 32);
-
-  return {
-    hex,
-    buffer,
-    roundedLength,
-    padding,
-    dataLength: originalBuf.length,
-    wordCount,
-    wordHexes,
-    wordStats,
-    getWord,
-    getSegments,
-    mload,
-    slice,
-  };
+  return { dataLength: originalBuf.length, wordCount, wordHexes, wordStats, segments, getWord };
 };

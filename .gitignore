@@ -22,8 +22,6 @@ _cjs
 _esm
 _types
 
-# Proxy server logs
-test/fixture/proxy-request*.json
-test/fixture/proxy-response*.json
+# Local test reports
 test/fixture/base-blocks-*.json
 test/fixture/base-blocks-success-*.json

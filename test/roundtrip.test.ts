@@ -63,7 +63,7 @@ describe('compress_call roundtrip', () => {
       test(name, { timeout: 60000 }, async () => {
         // flz/cd need a larger input to beat the raw size and emit a decompressor
         const tx = fixtureTx(alg === 'jit' ? u.MIN_BODY_SIZE : u.MIN_BODY_SIZE * 2);
-        if (!tx) return;
+        assert.ok(tx, 'fixture should contain a large enough input');
 
         const srcCd = u.normalizeCalldata(tx.input);
         const payload = u.mockEthCall({ from: tx.from, to: tx.to, data: srcCd });
@@ -95,7 +95,7 @@ describe('compress_call roundtrip', () => {
   for (const [corpus, load] of Object.entries(CORPORA)) {
     test(`all algorithms roundtrip 100%: ${corpus}`, { timeout: 120000 }, async () => {
       const txs = load();
-      if (!txs.length) return;
+      assert.ok(txs.length, `corpus ${corpus} should not be empty`);
 
       const pass: Record<Alg, number> = { jit: 0, flz: 0, cd: 0 };
       for (const tx of txs) {

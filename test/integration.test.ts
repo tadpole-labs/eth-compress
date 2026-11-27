@@ -80,7 +80,7 @@ describe('compressModule end-to-end', () => {
     const tx = u
       .loadFixture('36670119.raw.json')
       .transactions.find((t: any) => t.input?.length > 2000);
-    if (!tx) return;
+    assert.ok(tx, 'fixture should contain a >2000-char input');
 
     const res = await u.compressModule(
       u.BASE_RPC_URL,
@@ -160,8 +160,9 @@ describe('viem multicall with JIT compression', () => {
     const blockNumber = await u.retry2(() => c.getBlockNumber());
 
     for (const tx of largeTxs) {
-      try {
-        const result = await u.retry2(() =>
+      // best-effort: tolerate transient RPC failures on live Base, but never a wrong result
+      const result = await u
+        .retry2(() =>
           c.call({
             account: tx.from as `0x${string}`,
             to: u.TEST_ADDR[1] as `0x${string}`,
@@ -175,11 +176,9 @@ describe('viem multicall with JIT compression', () => {
               },
             ],
           }),
-        );
-        assert.equal(result.data?.toLowerCase(), tx.input.toLowerCase());
-      } catch {
-        // best-effort: tolerate transient RPC failures on live Base
-      }
+        )
+        .catch(() => null);
+      if (result) assert.equal(result.data?.toLowerCase(), tx.input.toLowerCase());
     }
   });
 });

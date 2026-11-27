@@ -2,13 +2,8 @@ import type { MemorySegment } from './utils.ts';
 import { _normHex, _uint8ArrayToHex, initMemoryView, MAX_128_BIT, MAX_256_BIT } from './utils.ts';
 
 const not = (a: bigint): bigint => ~a & MAX_256_BIT;
-const and = (a: bigint, b: bigint): bigint => a & b & MAX_256_BIT;
 const or = (a: bigint, b: bigint): bigint => (a | b) & MAX_256_BIT;
-const xor = (a: bigint, b: bigint): bigint => (a ^ b) & MAX_256_BIT;
-const add = (a: bigint, b: bigint): bigint => (a + b) & MAX_256_BIT;
-const sub = (a: bigint, b: bigint): bigint => (a - b) & MAX_256_BIT;
 const shl = (shift: bigint, value: bigint): bigint => (value << shift) & MAX_256_BIT;
-const shr = (shift: bigint, value: bigint): bigint => (value >> shift) & MAX_256_BIT;
 const sigext = (byteSize: bigint, value: bigint): bigint => {
   if (byteSize >= 31n) return value & MAX_256_BIT;
   const bits = Number((byteSize + 1n) * 8n);
@@ -40,7 +35,7 @@ export const _jitDecompressor = function (
   let padding = 28,
     bestW: string | null = null,
     bestF = 0,
-    originalTo = _normHex(to).padStart(16, '0'),
+    originalTo = _normHex(to),
     fromAddr = fromHex ? BigInt('0x' + fromHex) : 96n,
     selfbalance = 2n,
     ops: number[] = [],
@@ -55,18 +50,15 @@ export const _jitDecompressor = function (
 
   const decAddr = 224n,
     stackFreq = new Map<bigint, number>(),
-    decW = _decW,
     fromW = _pad64(fromHex ?? fromAddr.toString(16)),
     toW = _pad64(originalTo);
 
   for (const [w, st] of view.wordStats) {
     const f = st[0];
-    if (w === _zeroW || w === _cdsizeW || w === decW || w === fromW || w === toW) continue;
+    if (w === _zeroW || w === _cdsizeW || w === _decW || w === fromW || w === toW) continue;
     if (f > bestF) (bestF = f), (bestW = w);
   }
   if (bestW) selfbalance = BigInt('0x' + bestW);
-
-  const roundUp32 = (x: number) => (x + 31) & ~31;
 
   const getStackIdx = (val: bigint): number => {
     for (let i = stack.length - 1, d = 0; d < 16 && i >= 0; --i, ++d) {
@@ -74,8 +66,6 @@ export const _jitDecompressor = function (
     }
     return -1;
   };
-
-  const ctr = <K>(m: Map<K, number>, k: K, delta: number) => m.set(k, (m.get(k) || 0) + delta);
 
   const pushOp = (op: number, d?: Uint8Array | null) => {
     ops.push(op);
@@ -87,13 +77,13 @@ export const _jitDecompressor = function (
 
   const pushS = (v: bigint, freqDelta: number = 1) => {
     stack.push(v);
-    if (freqDelta !== 0) ctr(stackFreq, v, freqDelta);
+    if (freqDelta) stackFreq.set(v, (stackFreq.get(v) || 0) + freqDelta);
   };
 
   const pop2 = (): [bigint, bigint] => [stack.pop()!, stack.pop()!];
 
   const trackMem = (offset: number, size: number) => {
-    trackedMemSize = roundUp32(offset + size);
+    trackedMemSize = (offset + size + 31) & ~31;
   };
 
   let programCnt = 0n;
@@ -104,10 +94,6 @@ export const _jitDecompressor = function (
       pushS(stack[stack.length - 1]!, firstPass ? 0 : 1);
     }
     if (op === 0x50) stack.pop();
-    if (op === 0x47) pushS(selfbalance, 0);
-    if (op === 0x30) pushS(decAddr, 0);
-    if (op === 0x33) pushS(fromAddr, 0);
-    if (op === 0x36) pushS(32n, 0);
     if (op === 0x59) pushS(BigInt(trackedMemSize), 0);
     if (op === 0x0b) {
       // SIGNEXTEND
@@ -118,83 +104,37 @@ export const _jitDecompressor = function (
       // NOT
       pushS(not(stack.pop()!), 0);
     }
-    if (op === 0x18) {
-      // XOR
-      const [a, b] = pop2();
-      pushS(xor(a, b), 1);
-    }
-    if (op === 0x16) {
-      // AND
-      const [a, b] = pop2();
-      pushS(and(a, b), 1);
-    }
     if (op === 0x17) {
       // OR
       const [a, b] = pop2();
       pushS(or(a, b), 1);
-    }
-    if (op === 0x01) {
-      // ADD
-      const [a, b] = pop2();
-      pushS(add(a, b), 1);
-    }
-    if (op === 0x03) {
-      // SUB
-      const [a, b] = pop2();
-      pushS(sub(b, a), 1);
     }
     if (op === 0x1b) {
       // SHL
       const [shift, val] = pop2();
       pushS(shl(shift, val), 1);
     }
-    if (op === 0x1c) {
-      // SHR
-      const [shift, val] = pop2();
-      pushS(shr(shift, val), 1);
-    }
     if ((op >= 0x60 && op <= 0x7f) || op === 0x5f) {
       let v = 0n; // PUSH* and PUSH0
       for (const b of imm || []) v = (v << 8n) | BigInt(b);
-      if (!cleanEnv) {
-        if (v === selfbalance) {
-          pushS(v, 0);
-          pushOp(0x47);
-          return;
-        }
-        if (v === decAddr) {
-          pushS(v, 0);
-          pushOp(0x30);
-          return;
-        }
-        if (v === fromAddr) {
-          pushS(v, 0);
-          pushOp(0x33); // FROM ADDRESS
-          return;
-        }
-        if (v === 32n) {
-          pushS(v, 0);
-          pushOp(0x36); // CALLDATASIZE
-          return;
-        }
-      }
-      if (v === BigInt(trackedMemSize) && v != 0n) {
-        pushS(v, 0);
-        pushOp(0x59);
-        return;
-      }
+      // Cheapest 1-byte source of v, in priority order: seeded environment values,
+      // MSIZE, a DUP of a recent stack slot, PC.
+      const env = cleanEnv
+        ? 0
+        : v === selfbalance
+          ? 0x47 // SELFBALANCE
+          : v === decAddr
+            ? 0x30 // ADDRESS
+            : v === fromAddr
+              ? 0x33 // CALLER
+              : v === 32n
+                ? 0x36 // CALLDATASIZE
+                : 0;
+      if (env) return (pushS(v, 0), pushOp(env));
+      if (v === BigInt(trackedMemSize) && v != 0n) return (pushS(v, 0), pushOp(0x59));
       const idx = getStackIdx(v);
-      if (idx != -1 && op != 0x5f) {
-        const freqDelta = firstPass ? 1 : 0;
-        pushS(v, freqDelta);
-        pushOp(0x80 + idx);
-        return;
-      }
-      if (!firstPass && op !== 0x5f && v === programCnt) {
-        pushS(v, 0);
-        pushOp(0x58);
-        return;
-      }
+      if (idx != -1 && op != 0x5f) return (pushS(v, firstPass ? 1 : 0), pushOp(0x80 + idx));
+      if (!firstPass && op !== 0x5f && v === programCnt) return (pushS(v, 0), pushOp(0x58));
       if (v === MAX_256_BIT) {
         pushS(v, 0);
         pushOp(0x5f); // PUSH0
@@ -218,27 +158,19 @@ export const _jitDecompressor = function (
     }
     if (op === 0x53) {
       // MSTORE8
-      const [offset, _] = pop2();
-      trackMem(Number(offset), 1);
+      trackMem(Number(pop2()[0]), 1);
     }
     pushOp(op, imm || null);
   };
 
-  const op = (opcode: number) => addOp(opcode);
-
   const bytesLen = (v: bigint): number => {
-    if (v === 0n) return 0;
     let n = 0;
-    let t = v < 0n ? -v : v;
-    while (t > 0n) {
-      ++n;
-      t >>= 8n;
-    }
+    for (let t = v; t > 0n; t >>= 8n) ++n;
     return n;
   };
 
   const pushCost = (v: bigint): number =>
-    v === 0n || v === 1n || (v !== 0n && v === BigInt(trackedMemSize))
+    v === 0n || v === 1n || v === BigInt(trackedMemSize)
       ? 1
       : v === MAX_256_BIT
         ? 2
@@ -278,20 +210,16 @@ export const _jitDecompressor = function (
   };
   const emitOp = (o: number) => {
     plan.push({ t: 'op', o });
-    op(o);
+    addOp(o);
   };
 
   const estShlCost = (seg: MemorySegment[]) => {
-    let cost = 0;
-    let first = true;
-    for (let i = 0; i < seg.length; i++) {
-      const se = seg[i]!;
+    let cost = seg.length - 1; // one OR per extra segment
+    for (const se of seg) {
       const s = se >>> 8,
         e = se & 0xff;
       cost += 1 + (e - s + 1); // PUSH<n> immediate bytes
-      if (31 - e > 0) cost += 3; // PUSH1 shift + SHL
-      if (!first) cost += 1; // OR
-      first = false;
+      if (e < 31) cost += 3; // PUSH1 shift + SHL
     }
     return cost;
   };
@@ -341,30 +269,26 @@ export const _jitDecompressor = function (
     if (shlCost < bestCost) {
       bestCost = shlCost;
       bestEmit = () => {
-        let first = true;
-        for (let i = 0; i < seg.length; i++) {
-          const se = seg[i]!;
+        seg.forEach((se, i) => {
           const s = se >>> 8,
             e = se & 0xff;
-          const suffix0s = 31 - e;
           emitPushB(word.subarray(s, e + 1));
-          if (suffix0s > 0) {
-            emitPushN(suffix0s * 8);
+          if (e < 31) {
+            emitPushN((31 - e) * 8);
             emitOp(0x1b); // SHL
           }
-          if (!first) emitOp(0x17); // OR
-          first = false;
-        }
+          if (i) emitOp(0x17); // OR
+        });
       };
     }
-    return { literal, literalVal, bestCost, bestEmit, literalCost, shlCost };
+    return { bestCost, bestEmit, literalCost, shlCost };
   };
 
   let wordIndex = 0;
   while (wordIndex < wordCount) {
     const base = wordIndex * 32;
     const word = view.getWord(wordIndex);
-    const seg = view.getSegments(wordIndex);
+    const seg = view.segments[wordIndex]!;
     if (!seg.length) {
       ++wordIndex;
       continue;
@@ -373,16 +297,11 @@ export const _jitDecompressor = function (
     const wordHex = view.wordHexes[wordIndex]!;
     // Encode Run?
     let nextIndex = wordIndex + 1;
-    while (nextIndex < wordCount) {
-      const s2 = view.getSegments(nextIndex);
-      if (!s2.length) break;
-      if (view.wordHexes[nextIndex] !== wordHex) break;
-      ++nextIndex;
-    }
+    while (nextIndex < wordCount && view.wordHexes[nextIndex] === wordHex) ++nextIndex;
     const runLen = nextIndex - wordIndex;
+    const stats = view.wordStats.get(wordHex)!;
 
     if (runLen >= 2) {
-      const lastIndex = nextIndex - 1;
       const { bestEmit } = emitBestValueForWord(word, seg);
       // First store: keep word value on stack.
       bestEmit(); // push value
@@ -395,42 +314,29 @@ export const _jitDecompressor = function (
         emitOp(0x59); // MSIZE
         emitOp(0x52); // MSTORE
       }
-      const stats = view.wordStats.get(wordHex);
-      if (stats && stats[3] <= lastIndex) {
-        emitOp(0x50); // POP
-      }
+      if (stats[2] < nextIndex) emitOp(0x50); // POP: no later occurrence to DUP for
       wordIndex = nextIndex;
       continue;
     }
 
     const { literalCost, shlCost, bestCost, bestEmit } = emitBestValueForWord(word, seg);
     // Try MLOAD/MSTORE reuse
-    if (literalCost > 8) {
-      const stats = view.wordStats.get(wordHex);
-      if (stats && stats[6] !== -1 && wordIndex > stats[2]) {
-        const baseBytes = stats[4] === 0 ? 0 : (32 - Math.clz32(stats[4]) + 7) >> 3;
-        if (literalCost > stats[6] + baseBytes) {
-          emitPushN(stats[4]);
-          emitOp(0x51); // MLOAD
-          emitPushN(base);
-          emitOp(0x52); // MSTORE
-          ++wordIndex;
-          continue;
-        }
+    if (literalCost > 8 && wordIndex > stats[1]) {
+      const firstOffset = stats[1] * 32;
+      if (literalCost > 2 * bytesLen(BigInt(firstOffset)) + 3) {
+        emitPushN(firstOffset);
+        emitOp(0x51); // MLOAD
+        emitPushN(base);
+        emitOp(0x52); // MSTORE
+        ++wordIndex;
+        continue;
       }
     }
-    let byte8s = true;
-    for (let i = 0; i < seg.length; i++) {
-      const se = seg[i]!;
-      if (se >>> 8 !== (se & 0xff)) {
-        byte8s = false;
-        break;
-      }
-    }
+    const byte8s = seg.every((se) => se >>> 8 === (se & 0xff));
     const byte8sCost = seg.length * 3; // PUSH1(value), PUSH1(offset), MSTORE8
     if (byte8s && byte8sCost < bestCost && byte8sCost <= shlCost) {
-      for (let i = 0; i < seg.length; i++) {
-        const s = seg[i]! >>> 8;
+      for (const se of seg) {
+        const s = se >>> 8;
         emitPushN(word[s]);
         emitPushN(base + s);
         emitOp(0x53); // MSTORE8
@@ -477,18 +383,18 @@ export const _jitDecompressor = function (
   for (const step of plan) {
     if (step.t === 'num') pushN(step.v);
     else if (step.t === 'bytes') pushB(step.b);
-    else if (step.t === 'op') op(step.o);
+    else addOp(step.o);
   }
 
   let suffix = '';
   if (forward === 'none') {
     pushN(view.dataLength);
     pushN(padding);
-    op(revert ? 0xfd : 0xf3); // REVERT or RETURN the decompressed memory
+    addOp(revert ? 0xfd : 0xf3); // REVERT or RETURN the decompressed memory
   } else {
     // Stack: retSize=0, retOffset=0, argsSize, argsOffset
-    op(0x5f); // PUSH0 (retSize)
-    op(0x5f); // PUSH0 (retOffset)
+    addOp(0x5f); // PUSH0 (retSize)
+    addOp(0x5f); // PUSH0 (retOffset)
     pushN(view.dataLength); // argsSize
     pushN(padding); // argsOffset
     if (forward === 'call') {
@@ -504,32 +410,22 @@ export const _jitDecompressor = function (
     suffix += revert ? _revertSuffix : _returnSuffix;
   }
 
-  let outLen = ops.length;
-
-  for (let i = 0; i < ops.length; ++i)
-    if (ops[i] >= 0x60 && ops[i] <= 0x7f && data[i]) outLen += data[i]!.length;
-
-  const out = new Uint8Array(outLen);
-
-  for (let i = 0, o = 0; i < ops.length; ++i) {
-    out[o++] = ops[i]!;
-    if (ops[i] >= 0x60 && ops[i] <= 0x7f && data[i]) out.set(data[i]!, o), (o += data[i]!.length);
+  let code = '';
+  for (let i = 0; i < ops.length; ++i) {
+    code += _uint8ArrayToHex([ops[i]!]);
+    if (data[i]) code += _uint8ArrayToHex(data[i]!);
   }
 
-  const bytecode = '0x' + _uint8ArrayToHex(out) + suffix;
-  const calldataOut = '0x' + _pad64(originalTo);
   const fromOut = cleanEnv
     ? fromHex
       ? fromHex.padStart(40, '0')
       : undefined
     : fromAddr.toString(16).padStart(40, '0');
-  const balanceOut = cleanEnv ? '0' : selfbalance.toString(16);
-
   return {
-    bytecode,
-    calldata: calldataOut,
+    bytecode: '0x' + code + suffix,
+    calldata: '0x' + toW,
     to: DEC_ADDR,
     from: fromOut,
-    balance: balanceOut,
+    balance: cleanEnv ? '0' : selfbalance.toString(16),
   };
 };

@@ -1,37 +1,7 @@
-function hexString(data: unknown) {
-  const s = typeof data === 'string' ? data : String(data);
-  return s.startsWith('0x') || s.startsWith('0X') ? s.toLowerCase() : '0x' + s.toLowerCase();
-}
-
-function byteToString(b: number) {
-  return (b & 0xff).toString(16).padStart(2, '0');
-}
-
-function parseByte(data: string, i: number) {
-  return Number.parseInt(data.slice(i, i + 2), 16);
-}
-
-function _hexToBytes(hex: string) {
-  const s = hexString(hex).slice(2);
-  const out = new Uint8Array(s.length >> 1);
-  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(s.slice(i * 2, i * 2 + 2), 16);
-  return out;
-}
-
-function _bytesToHex(bytes: ArrayLike<number>) {
-  let out = '0x';
-  for (let i = 0; i < bytes.length; i++) out += byteToString(bytes[i]!);
-  return out;
-}
-
-function hexBody(data: unknown) {
-  const body = hexString(data).slice(2);
-  if (body.length % 2 !== 0) throw new Error('Hex string length must be a multiple of 2.');
-  return body;
-}
+import { _hexToUint8Array, _normHex, _uint8ArrayToHex } from './utils.ts';
 
 export function flzCompress(data: unknown) {
-  var ib = Array.from(_hexToBytes(hexString(data))),
+  var ib = Array.from(_hexToUint8Array(String(data))),
     b = ib.length - 4;
   var ht: number[] = [],
     ob: number[] = [],
@@ -79,28 +49,22 @@ export function flzCompress(data: unknown) {
     a = i;
   }
   literals(b + 4 - a, a);
-  return _bytesToHex(ob);
+  return '0x' + _uint8ArrayToHex(ob);
 }
 
 export function cdCompress(data: unknown) {
-  const body = hexBody(data);
-  var o = '0x',
-    z = 0,
-    y = 0,
-    i = 0,
-    c: number;
+  const hex = _normHex(String(data));
+  if (hex.length % 2 !== 0) throw new Error('Hex string length must be a multiple of 2.');
+  const ib = _hexToUint8Array(hex);
+  const ob: number[] = [];
+  let z = 0,
+    y = 0;
 
-  function pushByte(b: number) {
-    o += byteToString((o.length < 10 ? 0xff : 0x00) ^ b);
-  }
+  // Solady's cdCompress also negates the first 4 output bytes (selector-dispatch guard);
+  // our forwarder doesn't need it, so it is omitted here.
+  const rle = (v: number, d: number) => ob.push(0x00, d - 1 + v * 0x80);
 
-  function rle(v: number, d: number) {
-    pushByte(0x00);
-    pushByte(d - 1 + v * 0x80);
-  }
-
-  for (; i < body.length; i += 2) {
-    c = parseByte(body, i);
+  for (const c of ib) {
     if (!c) {
       if (y) rle(1, y), (y = 0);
       if (++z === 0x80) rle(0, 0x80), (z = 0);
@@ -113,9 +77,9 @@ export function cdCompress(data: unknown) {
     }
     if (y) rle(1, y), (y = 0);
     if (z) rle(0, z), (z = 0);
-    pushByte(c);
+    ob.push(c);
   }
   if (y) rle(1, y);
   if (z) rle(0, z);
-  return o;
+  return '0x' + _uint8ArrayToHex(ob);
 }
