@@ -42,6 +42,8 @@ export const compress_call = function (
   if (originalSize < MIN_BODY_SIZE) return payload;
 
   type Candidate = ReturnType<typeof _jitDecompressor>;
+  // Everything a candidate adds to the request: code and calldata.
+  const size = (c: Candidate) => c.bytecode.length + c.calldata.length;
   let best: Candidate;
 
   // Auto (no alg) compares JIT/FLZ/CD and keeps the smallest for every size; only an
@@ -55,7 +57,6 @@ export const compress_call = function (
       calldata,
       to: DEC_ADDR,
       from: fwdFrom,
-      balance: '0',
     });
     const candidates: Candidate[] = [];
     if (alg === 'flz' || !alg)
@@ -64,13 +65,11 @@ export const compress_call = function (
       candidates.push(fwd(rleFwdBytecode(to, forward, revert), cdCompress(inputData)));
     if (!alg) candidates.push(_jitDecompressor(inputData, to, from, forward, revert, clean_env));
 
-    best = candidates.reduce((a, b) =>
-      b.bytecode.length + b.calldata.length < a.bytecode.length + a.calldata.length ? b : a,
-    );
+    best = candidates.reduce((a, b) => (size(b) < size(a) ? b : a));
   }
 
   // Skip if not beneficial
-  if (best.bytecode.length + best.calldata.length >= originalSize) return payload;
+  if (size(best) >= originalSize) return payload;
 
   const compressedTxObj: any = { to: best.to, data: best.calldata };
   if (best.from) compressedTxObj.from = '0x' + best.from;
@@ -80,7 +79,10 @@ export const compress_call = function (
     params: [
       compressedTxObj,
       blockParam,
-      { ...overrides, [best.to]: { code: best.bytecode, balance: '0x' + best.balance } },
+      {
+        ...overrides,
+        [best.to]: { code: best.bytecode },
+      },
     ],
   };
 };

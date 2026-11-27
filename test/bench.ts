@@ -1,4 +1,4 @@
-// Ratio  = on-chain footprint (decompressor bytecode + compressed calldata) / original size.
+// Ratio  = footprint (decompressor bytecode + compressed calldata) / original size.
 // Ratios/gas are averaged only over txns all three algorithms compress to <70% of original.
 import * as u from './support/index.ts';
 
@@ -45,7 +45,7 @@ async function benchTx(tx: { from: string; to: string; input: string }): Promise
     const res = await u.runEvmBytecode(code, calldata, {
       state: {
         [tx.to]: { code: u.ECHO_CONTRACT_BYTECODE, balance: '0' },
-        [decAddr]: { code, balance: overrides[decAddr].balance || '0x0' },
+        [decAddr]: { code, balance: '0x0' },
       },
       contractAddress: decAddr,
       callerAddress: payload.params[0].from || u.CALLER_ADDRESS,

@@ -1,431 +1,208 @@
-import type { MemorySegment } from './utils.ts';
-import { _normHex, _uint8ArrayToHex, initMemoryView, MAX_128_BIT, MAX_256_BIT } from './utils.ts';
-
-const not = (a: bigint): bigint => ~a & MAX_256_BIT;
-const or = (a: bigint, b: bigint): bigint => (a | b) & MAX_256_BIT;
-const shl = (shift: bigint, value: bigint): bigint => (value << shift) & MAX_256_BIT;
-const sigext = (byteSize: bigint, value: bigint): bigint => {
-  if (byteSize >= 31n) return value & MAX_256_BIT;
-  const bits = Number((byteSize + 1n) * 8n);
-  return BigInt.asUintN(256, BigInt.asIntN(bits, value));
-};
+import { _hexToUint8Array, _normHex, _uint8ArrayToHex } from './utils.ts';
 
 export const DEC_ADDR = '0x00000000000000000000000000000000000000e0';
 
 export type ForwardMode = 'call' | 'delegatecall' | 'staticcall' | 'none';
 
-const _pad64 = (s: string) => s.padStart(64, '0'),
-  _zeroW = _pad64('0'),
-  _cdsizeW = _pad64('20'),
-  _decW = _pad64('e0'),
-  _returnSuffix = '3d5f5f3e3d5ff3',
-  _revertSuffix = '3d5f5f3e3d5ffd';
+type Decompressor = {
+  bytecode: string;
+  calldata: string;
+  to: string;
+  from?: string;
+};
 
-export const _jitDecompressor = function (
+// How many earlier candidates are tried per position when searching for repeats.
+const MAX_CHAIN = 32;
+
+// The compressed stream is the request calldata; the code is a small decoder loop compiled
+// for this payload, which rebuilds the original calldata from memory offset 0.
+// Control byte c:
+//   c <  32 * mk : MCOPY c + 3 bytes from the 2-byte memory offset that follows
+//   c >= 32 * mk : skip c & 31 bytes, then copy T[c >> 5] literal bytes from the stream
+// mk (how much of the control space goes to repeats) and the literal length table T are
+// chosen per payload. Output is byte-granular, so nested ABI data that drifts off the
+// 32-byte grid costs nothing extra.
+
+const hx = (v: number, bytes = 1) => v.toString(16).padStart(2 * bytes, '0');
+const push = (v: number) =>
+  v === 0 ? '5f' : v < 256 ? '60' + hx(v) : v < 65536 ? '61' + hx(v, 2) : '62' + hx(v, 3);
+
+type Token = { p: number; n: number; l: number }; // l < 0: repeat of n bytes
+
+// Optimal parse into tokens. skip[i]: byte i is already correct in memory.
+const tokenize = (
+  skip: Uint8Array,
+  last: number,
+  lens: number[],
+  matchLen: Uint8Array,
+  cap: number,
+  endCost: number,
+): { toks: Token[]; exact: boolean } => {
+  const N = skip.length;
+  const cost = new Float64Array(N + 1).fill(Infinity);
+  const prev = new Int32Array(N + 1);
+  const tok = new Int32Array(N + 1);
+  cost[0] = 0;
+  for (let p = 0; p < N; ++p) {
+    const c = cost[p]!;
+    if (c === Infinity) continue;
+    let run = 0;
+    while (run < 31 && p + run < N && skip[p + run]) ++run;
+    // a literal starts either right here or after the whole skippable run
+    for (let z = 0; z <= run; z += run || 1)
+      for (const l of lens) {
+        const e = p + z + l;
+        if (e <= N && e > p && c + 1 + l < cost[e]!)
+          (cost[e] = c + 1 + l), (prev[e] = p), (tok[e] = (z << 8) | l);
+      }
+    for (let l = Math.min(matchLen[p]!, cap); l >= 3; --l)
+      if (c + 3 <= cost[p + l]!) (cost[p + l] = c + 3), (prev[p + l] = p), (tok[p + l] = -1);
+  }
+  // Ending exactly at N lets the tail reuse the output pointer as the calldata length.
+  let e = N,
+    best = cost[N]! + 1;
+  for (let k = last; k < N; ++k)
+    if (cost[k]! + endCost < best) (best = cost[k]! + endCost), (e = k);
+  const exact = e === N;
+  const toks: Token[] = [];
+  for (; e > 0; e = prev[e]!) {
+    const p = prev[e]!;
+    toks.push(tok[e]! < 0 ? { p, n: e - p, l: -1 } : { p, n: tok[e]! >> 8, l: tok[e]! & 0xff });
+  }
+  return { toks: toks.reverse(), exact };
+};
+
+export const _jitDecompressor = (
   calldata: string,
   to: string,
   from?: string,
   forward: ForwardMode = 'call',
   revert = false,
   clean_env = false,
-): { bytecode: string; calldata: string; to: string; from?: string; balance: string } {
-  const fromHex = from ? _normHex(from) : null;
-  const cleanEnv = clean_env || forward === 'none';
+): Decompressor => {
+  const b = _hexToUint8Array(calldata);
+  const N = b.length;
+  const hex = _uint8ArrayToHex(b);
+  const toHex = _normHex(to).padStart(40, '0');
+  const fromHex = from ? _normHex(from).padStart(40, '0') : '';
+  const skip = new Uint8Array(N);
+  for (let i = 0; i < N; ++i) skip[i] = b[i] === 0 ? 1 : 0;
 
-  let padding = 28,
-    bestW: string | null = null,
-    bestF = 0,
-    originalTo = _normHex(to),
-    fromAddr = fromHex ? BigInt('0x' + fromHex) : 96n,
-    selfbalance = 2n,
-    ops: number[] = [],
-    data: (Uint8Array | null)[] = [],
-    stack: bigint[] = [],
-    trackedMemSize = 0,
-    mem: bigint[] = [],
-    firstPass = true;
-
-  const view = initMemoryView(calldata, padding);
-  const { wordCount } = view;
-
-  const decAddr = 224n,
-    stackFreq = new Map<bigint, number>(),
-    fromW = _pad64(fromHex ?? fromAddr.toString(16)),
-    toW = _pad64(originalTo);
-
-  for (const [w, st] of view.wordStats) {
-    const f = st[0];
-    if (w === _zeroW || w === _cdsizeW || w === _decW || w === fromW || w === toW) continue;
-    if (f > bestF) (bestF = f), (bestW = w);
+  // Prelude: words that are cheaper to MSTORE up front than to carry as literals.
+  // Each write equals the final content of its 32-byte window, so the decoder skips over it.
+  let prelude = '';
+  const seen = new Set<string>();
+  const word = (p: number, value: string) => {
+    const key = hex.substr(p * 2, 64);
+    if (p > 0xffff || seen.has(key) || prelude.length > 200) return false;
+    seen.add(key);
+    prelude += value + push(p) + '52';
+    skip.fill(1, p, p + 32);
+    return true;
+  };
+  const addressWord = (addr: string, op: string) => {
+    for (let at = -1; (at = hex.indexOf('0'.repeat(24) + addr, at + 1)) >= 0; )
+      if (at % 2 === 0) return word(at / 2, op);
+    return false;
+  };
+  if (fromHex && !clean_env && forward !== 'none') addressWord(fromHex, '33'); // CALLER
+  // the target is pushed once up front and DUPed here and for the forwarding call
+  const dupTo = forward !== 'none' && addressWord(toHex, '80');
+  for (let p = 0; p + 32 <= N; ++p) {
+    if (b[p] !== 0xff || (p && b[p - 1] === 0xff)) continue;
+    let ff = 1;
+    while (ff < 32 && b[p + ff] === 0xff) ++ff;
+    if (ff < 12) continue;
+    let inv = '';
+    for (let i = p + ff; i < p + 32; ++i) inv += hx(b[i]! ^ 0xff);
+    word(p, (ff === 32 ? '5f' : hx(0x5f + 32 - ff) + inv) + '19'); // PUSH ~x NOT
   }
-  if (bestW) selfbalance = BigInt('0x' + bestW);
+  let last = N;
+  while (last > 0 && skip[last - 1]) --last;
 
-  const getStackIdx = (val: bigint): number => {
-    for (let i = stack.length - 1, d = 0; d < 16 && i >= 0; --i, ++d) {
-      if (stack[i] === val) return d;
-    }
-    return -1;
-  };
-
-  const pushOp = (op: number, d?: Uint8Array | null) => {
-    ops.push(op);
-    data.push(d ?? null);
-    // Byte offset of next opcode in the final bytecode stream.
-    // For PUSHn (0x60..0x7f), add the immediate length (n) as well.
-    programCnt += BigInt(1 + (op >= 0x60 && op <= 0x7f ? op - 0x5f : 0));
-  };
-
-  const pushS = (v: bigint, freqDelta: number = 1) => {
-    stack.push(v);
-    if (freqDelta) stackFreq.set(v, (stackFreq.get(v) || 0) + freqDelta);
-  };
-
-  const pop2 = (): [bigint, bigint] => [stack.pop()!, stack.pop()!];
-
-  const trackMem = (offset: number, size: number) => {
-    trackedMemSize = (offset + size + 31) & ~31;
-  };
-
-  let programCnt = 0n;
-
-  const addOp = (op: number, imm?: Uint8Array) => {
-    if (op === 0x80) {
-      // DUP1
-      pushS(stack[stack.length - 1]!, firstPass ? 0 : 1);
-    }
-    if (op === 0x50) stack.pop();
-    if (op === 0x59) pushS(BigInt(trackedMemSize), 0);
-    if (op === 0x0b) {
-      // SIGNEXTEND
-      const [byteSize, val] = pop2();
-      pushS(sigext(byteSize, val), 1);
-    }
-    if (op === 0x19) {
-      // NOT
-      pushS(not(stack.pop()!), 0);
-    }
-    if (op === 0x17) {
-      // OR
-      const [a, b] = pop2();
-      pushS(or(a, b), 1);
-    }
-    if (op === 0x1b) {
-      // SHL
-      const [shift, val] = pop2();
-      pushS(shl(shift, val), 1);
-    }
-    if ((op >= 0x60 && op <= 0x7f) || op === 0x5f) {
-      let v = 0n; // PUSH* and PUSH0
-      for (const b of imm || []) v = (v << 8n) | BigInt(b);
-      // Cheapest 1-byte source of v, in priority order: seeded environment values,
-      // MSIZE, a DUP of a recent stack slot, PC.
-      const env = cleanEnv
-        ? 0
-        : v === selfbalance
-          ? 0x47 // SELFBALANCE
-          : v === decAddr
-            ? 0x30 // ADDRESS
-            : v === fromAddr
-              ? 0x33 // CALLER
-              : v === 32n
-                ? 0x36 // CALLDATASIZE
-                : 0;
-      if (env) return (pushS(v, 0), pushOp(env));
-      if (v === BigInt(trackedMemSize) && v != 0n) return (pushS(v, 0), pushOp(0x59));
-      const idx = getStackIdx(v);
-      if (idx != -1 && op != 0x5f) return (pushS(v, firstPass ? 1 : 0), pushOp(0x80 + idx));
-      if (!firstPass && op !== 0x5f && v === programCnt) return (pushS(v, 0), pushOp(0x58));
-      if (v === MAX_256_BIT) {
-        pushS(v, 0);
-        pushOp(0x5f); // PUSH0
-        pushOp(0x19); // NOT
-        return;
-      }
-      pushS(v, 1);
-      pushOp(op, imm || null);
-      return;
-    }
-    if (op === 0x51) {
-      // MLOAD
-      pushS(mem[Number(stack.pop()!) >>> 5] ?? 0n, 0);
-    }
-    if (op === 0x52) {
-      // MSTORE
-      const [offset, value] = pop2();
-      const k = Number(offset);
-      mem[k >>> 5] = value & MAX_256_BIT;
-      trackMem(k, 32);
-    }
-    if (op === 0x53) {
-      // MSTORE8
-      trackMem(Number(pop2()[0]), 1);
-    }
-    pushOp(op, imm || null);
-  };
-
-  const bytesLen = (v: bigint): number => {
-    let n = 0;
-    for (let t = v; t > 0n; t >>= 8n) ++n;
-    return n;
-  };
-
-  const pushCost = (v: bigint): number =>
-    v === 0n || v === 1n || v === BigInt(trackedMemSize)
-      ? 1
-      : v === MAX_256_BIT
-        ? 2
-        : 1 + bytesLen(v);
-
-  const pushN = (value: number | bigint) => {
-    const v = typeof value === 'bigint' ? value : BigInt(value);
-    if (v > 0n && v === BigInt(trackedMemSize)) return addOp(0x59);
-    if (v === 0n) return addOp(0x5f);
-
-    let tmp = v;
-    const len = bytesLen(tmp);
-    const bytes = new Uint8Array(len);
-    for (let i = len - 1; i >= 0; --i) {
-      bytes[i] = Number(tmp & 0xffn);
-      tmp >>= 8n;
-    }
-    return addOp(0x5f + len, bytes);
-  };
-
-  const pushB = (buf: Uint8Array) => addOp(0x5f + buf.length, buf);
-
-  type PlanStep =
-    | { t: 'num'; v: number | bigint }
-    | { t: 'bytes'; b: Uint8Array }
-    | { t: 'op'; o: number };
-
-  const plan: PlanStep[] = [];
-
-  const emitPushN = (v: number | bigint) => {
-    plan.push({ t: 'num', v });
-    pushN(v);
-  };
-  const emitPushB = (b: Uint8Array) => {
-    plan.push({ t: 'bytes', b });
-    pushB(b);
-  };
-  const emitOp = (o: number) => {
-    plan.push({ t: 'op', o });
-    addOp(o);
-  };
-
-  const estShlCost = (seg: MemorySegment[]) => {
-    let cost = seg.length - 1; // one OR per extra segment
-    for (const se of seg) {
-      const s = se >>> 8,
-        e = se & 0xff;
-      cost += 1 + (e - s + 1); // PUSH<n> immediate bytes
-      if (e < 31) cost += 3; // PUSH1 shift + SHL
-    }
-    return cost;
-  };
-
-  const emitBestValueForWord = (word: Uint8Array, seg: MemorySegment[]) => {
-    const literal = word.subarray(seg[0]! >>> 8);
-    let literalVal = 0n;
-    for (let i = 0; i < literal.length; i++) literalVal = (literalVal << 8n) | BigInt(literal[i]!);
-    const literalCost = pushCost(literalVal);
-    const shlCost = estShlCost(seg);
-    let bestCost = literalCost;
-    let bestEmit: () => void = () => emitPushB(literal);
-    // Try NOT: PUSH(~x) NOT
-    const notVal = not(literalVal);
-    const notCost = pushCost(notVal) + 1;
-    if (notCost < bestCost) {
-      bestCost = notCost;
-      bestEmit = () => {
-        emitPushN(notVal);
-        emitOp(0x19);
-      };
-    }
-
-    // Try SIGNEXTEND
-    for (let numBytes = 1; numBytes < literal.length; numBytes++) {
-      const mask = (1n << BigInt(numBytes * 8)) - 1n;
-      const truncated = literalVal & mask;
-      const extended = sigext(BigInt(numBytes - 1), truncated);
-      if (
-        extended === literalVal &&
-        (truncated & (1n << BigInt(numBytes * 8 - 1))) !== 0n // must be negative in that width
-      ) {
-        const signCost = pushCost(truncated) + 3; // PUSH + PUSH1 + SIGNEXTEND
-        if (signCost < bestCost) {
-          bestCost = signCost;
-          bestEmit = () => {
-            emitPushN(truncated);
-            emitPushN(numBytes - 1);
-            emitOp(0x0b);
-          };
-        }
-        break;
-      }
-    }
-
-    // Try SHL/OR
-    if (shlCost < bestCost) {
-      bestCost = shlCost;
-      bestEmit = () => {
-        seg.forEach((se, i) => {
-          const s = se >>> 8,
-            e = se & 0xff;
-          emitPushB(word.subarray(s, e + 1));
-          if (e < 31) {
-            emitPushN((31 - e) * 8);
-            emitOp(0x1b); // SHL
-          }
-          if (i) emitOp(0x17); // OR
-        });
-      };
-    }
-    return { bestCost, bestEmit, literalCost, shlCost };
-  };
-
-  let wordIndex = 0;
-  while (wordIndex < wordCount) {
-    const base = wordIndex * 32;
-    const word = view.getWord(wordIndex);
-    const seg = view.segments[wordIndex]!;
-    if (!seg.length) {
-      ++wordIndex;
+  // Longest earlier, non-overlapping repeat at every position (sources within 2 bytes)
+  const matchLen = new Uint8Array(N);
+  const matchSrc = new Int32Array(N);
+  const chains = new Map<number, number[]>();
+  for (let p = 0; p + 3 <= N; ++p) {
+    const key = b[p]! | (b[p + 1]! << 8) | (b[p + 2]! << 16);
+    const chain = chains.get(key);
+    if (!chain) {
+      if (p < 65536) chains.set(key, [p]);
       continue;
     }
-
-    const wordHex = view.wordHexes[wordIndex]!;
-    // Encode Run?
-    let nextIndex = wordIndex + 1;
-    while (nextIndex < wordCount && view.wordHexes[nextIndex] === wordHex) ++nextIndex;
-    const runLen = nextIndex - wordIndex;
-    const stats = view.wordStats.get(wordHex)!;
-
-    if (runLen >= 2) {
-      const { bestEmit } = emitBestValueForWord(word, seg);
-      // First store: keep word value on stack.
-      bestEmit(); // push value
-      emitOp(0x80); // DUP1 (keep value)
-      emitPushN(base); // offset (MSIZE if aligned)
-      emitOp(0x52); // MSTORE
-
-      for (let j = 1; j < runLen; j++) {
-        emitOp(0x80); // DUP1
-        emitOp(0x59); // MSIZE
-        emitOp(0x52); // MSTORE
-      }
-      if (stats[2] < nextIndex) emitOp(0x50); // POP: no later occurrence to DUP for
-      wordIndex = nextIndex;
-      continue;
+    for (let i = chain.length - 1; i >= 0 && i >= chain.length - MAX_CHAIN; --i) {
+      const s = chain[i]!;
+      let l = 0;
+      while (l < 66 && s + l < p && p + l < N && b[s + l] === b[p + l]) ++l;
+      if (l > matchLen[p]!) (matchLen[p] = l), (matchSrc[p] = s);
     }
-
-    const { literalCost, shlCost, bestCost, bestEmit } = emitBestValueForWord(word, seg);
-    // Try MLOAD/MSTORE reuse
-    if (literalCost > 8 && wordIndex > stats[1]) {
-      const firstOffset = stats[1] * 32;
-      if (literalCost > 2 * bytesLen(BigInt(firstOffset)) + 3) {
-        emitPushN(firstOffset);
-        emitOp(0x51); // MLOAD
-        emitPushN(base);
-        emitOp(0x52); // MSTORE
-        ++wordIndex;
-        continue;
-      }
-    }
-    const byte8s = seg.every((se) => se >>> 8 === (se & 0xff));
-    const byte8sCost = seg.length * 3; // PUSH1(value), PUSH1(offset), MSTORE8
-    if (byte8s && byte8sCost < bestCost && byte8sCost <= shlCost) {
-      for (const se of seg) {
-        const s = se >>> 8;
-        emitPushN(word[s]);
-        emitPushN(base + s);
-        emitOp(0x53); // MSTORE8
-      }
-      ++wordIndex;
-      continue;
-    }
-    // Default
-    bestEmit();
-    emitPushN(base);
-    emitOp(0x52); // MSTORE
-    ++wordIndex;
+    if (key && p < 65536) chain.push(p);
   }
 
-  // 2nd pass: preseed dictionary + emit final ops
-  ops = [];
-  data = [];
-  stack = [];
-  trackedMemSize = 0;
-  mem = [];
-  firstPass = false;
-  programCnt = 0n;
+  // Unconstrained parse to learn which literal lengths this payload wants
+  const endCost = push(N).length / 2;
+  const any = Array.from({ length: 33 }, (_, i) => i);
+  const hist = new Map<number, number>();
+  let repeats = false;
+  for (const t of tokenize(skip, last, any, matchLen, 66, endCost).toks) {
+    if (t.l < 0) repeats = true;
+    else if (t.l > 1) hist.set(t.l, (hist.get(t.l) || 0) + 1);
+  }
+  const ranked = [...hist].sort((x, y) => y[1] - x[1]).map((x) => x[0]);
 
-  const pre: { val: bigint; uses: number; net: number; p: number }[] = [];
-  for (const [val, uses] of stackFreq) {
-    if (
-      uses > 1 &&
-      val !== 0n &&
-      val !== 32n &&
-      val !== selfbalance &&
-      val !== decAddr &&
-      val !== fromAddr &&
-      val <= MAX_128_BIT
-    ) {
-      const p = pushCost(val);
-      const net = uses * (p - 1) - p;
-      if (net > 0) pre.push({ val, uses, net, p });
+  const head = (dupTo ? '73' + toHex : '') + prelude + '5f'; // stack: [to] o
+  let best = '',
+    bestData = '';
+  for (const mk of repeats ? [0, 1, 2] : [0]) {
+    // literal lengths, looked up by the decoder from the first bytes of the stream
+    const T = [0, 1, ...ranked.slice(0, 6 - mk)];
+    const base = 32 * (8 - mk); // control bytes from here up are repeats
+    const { toks, exact } = tokenize(skip, last, T, matchLen, mk && 32 * mk + 2, endCost);
+    let data = T.map((x) => hx(x)).join('');
+    for (const { p, n, l } of toks) {
+      if (l < 0) data += hx(base + n - 3) + hx(matchSrc[p]!, 2);
+      else data += hx((T.indexOf(l) << 5) | n) + hex.substr((p + n) * 2, l * 2);
     }
+    // only the literal path checks for the end of the stream
+    if (toks.length && toks[toks.length - 1]!.l < 0) data += '00';
+
+    const loop = head.length / 2 + 2;
+    // i = T.length; JUMPDEST; c = byte at i; ++i                           -> i o c
+    let code = head + push(T.length) + '5b80355f1a906001019190';
+    if (mk)
+      code +=
+        // c < base: literal
+        '8060' +
+        hx(base) +
+        '1160' +
+        hx(code.length / 2 + 27) +
+        '57' +
+        // MCOPY(o, src, c - base + 3); o += len; i += 2; next token
+        ('60' + hx(base - 3) + '900380833560f01c835e0190600201' + '60' + hx(loop) + '565b');
+    code +=
+      // n = c & 31; l = stream[c >> 5]                                     -> i o n l
+      '80601f169060051c355f1a' +
+      // o += n; CALLDATACOPY(o, i, l); o += l; i += l; loop while i < CALLDATASIZE -> o i
+      ('9101818382378101910136811060' + hx(loop) + '57');
+    if (forward === 'none') code += (exact ? '81' : push(N)) + '5f' + (revert ? 'fd' : 'f3');
+    else
+      code +=
+        // retSize, retOffset, argsSize, argsOffset, [value], to, gas
+        '5f5f' +
+        (exact ? '83' : push(N)) +
+        '5f' +
+        (forward === 'call' ? '34' : '') +
+        (dupTo ? (forward === 'call' ? '87' : '86') : '73' + toHex) +
+        ('5a' + (forward === 'call' ? 'f1' : forward === 'delegatecall' ? 'f4' : 'fa')) +
+        ('3d5f5f3e3d5f' + (revert ? 'fd' : 'f3'));
+    if (!best || code.length + data.length < best.length + bestData.length)
+      (best = code), (bestData = data);
   }
-
-  pre.sort((a, b) => b.net - a.net || b.uses - a.uses || a.p - b.p);
-  for (let i = 0; i < 15 && i < pre.length; ++i) pushN(pre[i]!.val);
-
-  for (const step of plan) {
-    if (step.t === 'num') pushN(step.v);
-    else if (step.t === 'bytes') pushB(step.b);
-    else addOp(step.o);
-  }
-
-  let suffix = '';
-  if (forward === 'none') {
-    pushN(view.dataLength);
-    pushN(padding);
-    addOp(revert ? 0xfd : 0xf3); // REVERT or RETURN the decompressed memory
-  } else {
-    // Stack: retSize=0, retOffset=0, argsSize, argsOffset
-    addOp(0x5f); // PUSH0 (retSize)
-    addOp(0x5f); // PUSH0 (retOffset)
-    pushN(view.dataLength); // argsSize
-    pushN(padding); // argsOffset
-    if (forward === 'call') {
-      // CALLVALUE PUSH0 CALLDATALOAD GAS CALL
-      suffix = '345f355af1';
-    } else if (forward === 'delegatecall') {
-      // PUSH0 CALLDATALOAD GAS DELEGATECALL (no value param)
-      suffix = '5f355af4';
-    } else {
-      // PUSH0 CALLDATALOAD GAS STATICCALL (no value param)
-      suffix = '5f355afa';
-    }
-    suffix += revert ? _revertSuffix : _returnSuffix;
-  }
-
-  let code = '';
-  for (let i = 0; i < ops.length; ++i) {
-    code += _uint8ArrayToHex([ops[i]!]);
-    if (data[i]) code += _uint8ArrayToHex(data[i]!);
-  }
-
-  const fromOut = cleanEnv
-    ? fromHex
-      ? fromHex.padStart(40, '0')
-      : undefined
-    : fromAddr.toString(16).padStart(40, '0');
   return {
-    bytecode: '0x' + code + suffix,
-    calldata: '0x' + toW,
+    bytecode: '0x' + best,
+    calldata: '0x' + bestData,
     to: DEC_ADDR,
-    from: fromOut,
-    balance: cleanEnv ? '0' : selfbalance.toString(16),
+    from: fromHex || undefined,
   };
 };

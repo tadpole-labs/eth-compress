@@ -21,7 +21,7 @@ async function roundtrip(
   if (!opts.none) {
     evmOpts.state = {
       [targetAddr]: { code: u.ECHO_CONTRACT_BYTECODE, balance: '0' },
-      [decAddr]: { code, balance: so[decAddr].balance || '0x0' },
+      [decAddr]: { code, balance: '0x0' },
     };
     evmOpts.contractAddress = decAddr;
     evmOpts.callerAddress = payload.params[0].from || u.CALLER_ADDRESS;
@@ -115,13 +115,26 @@ describe('compress_call roundtrip', () => {
     });
   }
 
+  // Repeat sources are 2-byte offsets, so output past 64 KB can only copy from below it.
+  test('jit: input beyond 64 KB', { timeout: 60000 }, async () => {
+    let x = 1;
+    const rnd = () => ((x = (Math.imul(x, 1103515245) + 12345) >>> 0) >>> 16) & 0xff;
+    const noise = Array.from({ length: 70000 }, () => rnd().toString(16).padStart(2, '0')).join('');
+    const srcCd = '0x' + noise + '00'.repeat(200000);
+    const payload = u.mockEthCall({ to: u.TEST_ADDR[1], data: srcCd });
+    const r = await roundtrip(u.compress_call(payload, 'jit'), srcCd, u.TEST_ADDR[1]);
+    assert.ok(r.compressed, 'expected a decompressor state override');
+    assert.ok(r.ok, 'decompressed calldata should equal source');
+  });
+
   // Auto-select (no alg) compiles all three and keeps the smallest footprint, so it must
   // never be larger than any single forced algorithm.
   test('auto-select keeps the smallest footprint at every size', () => {
     const footprint = (payload: any, srcLen: number) => {
       const so = payload.params?.[2];
       const dec = so && Object.keys(so).find((a) => so[a]?.code);
-      return dec ? so[dec].code.length + payload.params[0].data.length : srcLen;
+      if (!dec) return srcLen;
+      return so[dec].code.length + payload.params[0].data.length;
     };
     for (const tx of u.baseBlockTransactions(u.MIN_BODY_SIZE)) {
       const srcCd = u.normalizeCalldata(tx.input);
